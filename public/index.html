@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<title>Where's My Muni? — every Muni, BART & Caltrain in SF, live</title>
+<meta name="description" content="Live map of every Muni bus and train, BART train and Caltrain in San Francisco. Tell it where you're going and watch your ride crawl toward you." />
+<meta property="og:title" content="Where's My Muni?" />
+<meta property="og:description" content="Every Muni, BART & Caltrain in SF on one live map. Tell it where you're going and watch your ride come to you." />
+<meta property="og:type" content="website" />
+<meta property="og:image" content="/og.png" />
+<meta name="twitter:card" content="summary_large_image" />
+<meta name="twitter:title" content="Where's My Muni?" />
+<meta name="twitter:description" content="Every Muni, BART & Caltrain in SF on one live map. Tell it where you're going and watch your ride come to you." />
+<meta name="twitter:image" content="/og.png" />
+<meta name="theme-color" content="#0b0d12" />
+<link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+<link href="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.css" rel="stylesheet" />
+<link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+<div id="map"></div>
+
+<header id="panel" class="glass">
+  <div class="brand">
+    <div class="logo">🚋</div>
+    <div>
+      <h1>Where's my Muni?</h1>
+      <p class="tag">Every Muni, BART &amp; Caltrain in SF. Live.</p>
+    </div>
+    <button id="collapse" class="icon-btn" title="Collapse" aria-label="Collapse panel">▾</button>
+  </div>
+
+  <div id="planner">
+    <div class="field">
+      <span class="dot from"></span>
+      <input id="from" type="text" placeholder="Where are you?" autocomplete="off" spellcheck="false" />
+      <button id="locate" class="icon-btn" title="Use my location" aria-label="Use my location">◎</button>
+    </div>
+    <div class="field">
+      <span class="dot to"></span>
+      <input id="to" type="text" placeholder="Where to?" autocomplete="off" spellcheck="false" />
+      <button id="swap" class="icon-btn" title="Swap" aria-label="Swap origin and destination">⇅</button>
+    </div>
+    <ul id="suggest" class="suggest hidden"></ul>
+    <div id="hints" class="hints">
+      <span>Try:</span>
+      <button data-from="Mission Dolores Park" data-to="Ferry Building">Dolores Park → Ferry Building</button>
+      <button data-from="Ocean Beach" data-to="Montgomery St BART">Ocean Beach → Montgomery</button>
+      <button data-from="Caltrain 4th & King" data-to="Palo Alto Caltrain">4th &amp; King → Palo Alto</button>
+    </div>
+  </div>
+
+  <div id="results" class="hidden"></div>
+</header>
+
+<div id="status" class="glass">
+  <span id="count">Loading live positions…</span>
+  <div class="legend">
+    <button class="chip on" data-kind="bus"><i style="background:#1f77c9"></i>Muni bus</button>
+    <button class="chip on" data-kind="rail"><i style="background:#f2b134"></i>Muni Metro</button>
+    <button class="chip on" data-kind="bart"><i style="background:#37c3f0"></i>BART</button>
+    <button class="chip on" data-kind="caltrain"><i style="background:#ce202f"></i>Caltrain</button>
+  </div>
+</div>
+
+<a id="share" class="glass share" href="#" target="_blank" rel="noopener" title="Share on X">
+  <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path fill="currentColor" d="M18.244 2.25h3.308l-7.227 8.26 8.502 11.24H16.17l-5.214-6.817L4.99 21.75H1.68l7.73-8.835L1.254 2.25H8.08l4.713 6.231zm-1.161 17.52h1.833L7.084 4.126H5.117z"/></svg>
+  <span>Share</span>
+</a>
+
+<div id="toast" class="hidden"></div>
+
+<script src="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.js"></script>
+<script src="/app.js"></script>
+</body>
+</html>

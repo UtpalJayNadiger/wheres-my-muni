@@ -258,7 +258,8 @@
     const frac = poll.pollMs ? 1 - remaining / poll.pollMs : 0;
     let txt = `<span class="live"><span class="pulse"></span>LIVE</span><b>${shown.length}</b> vehicles · ${n.bus} buses · ${n.rail} Muni trains · ${n.bart} BART · ${n.caltrain} Caltrain
       <span class="upd" title="511 lets us pull positions once a minute; between pulls vehicles keep moving at their last known speed">feed ${age}s ago · next in ${Math.ceil(remaining / 1000)}s</span>`;
-    if (poll.errors?.transit) txt += ` · <span style="color:#ff8a8a">Muni feed: ${esc(poll.errors.transit)}</span>`;
+    if (poll.errors?.transit === 'no FIVE11_API_KEY') txt += ` · <span style="color:#f2b134">Muni + Caltrain need a free 511 token in .env → <a href="https://511.org/open-data/token" target="_blank" style="color:#f2b134">get one</a></span>`;
+    else if (poll.errors?.transit) txt += ` · <span style="color:#ff8a8a">Muni feed: ${esc(poll.errors.transit)}</span>`;
     $('#count').innerHTML = txt;
     $('#bar').style.width = (Math.max(0, Math.min(1, frac)) * 100).toFixed(1) + '%';
   }

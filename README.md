@@ -1,12 +1,32 @@
 # Where's my Muni? 🚋
 
-Live map of **every Muni bus and train, every BART train and every Caltrain** in San Francisco, with a tiny "where are you → where to?" planner that highlights the lines that connect the two places and shows the vehicles heading your way.
+Every **Muni bus and train, BART train and Caltrain** in San Francisco on one live map. Type where you are and where you're going; it highlights the lines that connect them and rings the exact vehicles heading your way.
 
-- Muni + Caltrain positions: [511.org](https://511.org/open-data/transit) GTFS-Realtime (regional feed, one call a minute)
-- BART: BART doesn't publish train positions, so trains are placed on the line from BART's real-time arrival estimates (every station, every 30s) using scheduled segment times. Labeled as estimated in the UI.
-- Basemap: [OpenFreeMap](https://openfreemap.org) (no key). Geocoding: [Photon](https://photon.komoot.io).
+![Where's my Muni](public/og.png)
+
+## Run it in 2 minutes
+
+```bash
+git clone https://github.com/UtpalJayNadiger/wheres-my-muni && cd wheres-my-muni
+npm install
+cp .env.example .env    # paste your free 511 token (link below)
+npm start               # → http://localhost:3000
+```
+
+Get a free 511.org token here (instant, emailed): https://511.org/open-data/token. Without it you still get BART; Muni and Caltrain need the token.
+
+Or with Docker: `docker build -t wheres-my-muni . && docker run -p 3000:3000 -e FIVE11_API_KEY=... wheres-my-muni`
+
+## How it works
+
+- **One Node process, no database.** It polls 511.org's regional GTFS-Realtime vehicle positions feed once every 65s (511 caps a token at **60 requests/hour**, so never fetch per-user or per-region), keeps the snapshot in memory and serves it to every browser from `/api/vehicles`.
+- **Muni + Caltrain** positions are real. Between polls the browser dead-reckons each vehicle along its route line at its last reported speed, then eases onto the real position when the next poll lands.
+- **BART** publishes no vehicle positions, so the server places trains on the line from BART's real-time arrival estimates for every station (every 30s) using scheduled segment times. Labeled "estimated" in the UI; the planner uses BART's real minutes when you board at a BART station.
+- **Planner**: nearest stops within a short walk of both points → direct lines (and one-transfer options only when they're clearly faster), ETAs from vehicle position + schedule.
+- Map: [MapLibre GL](https://maplibre.org) + [OpenFreeMap](https://openfreemap.org) dark tiles (no key). Geocoding: [Photon](https://photon.komoot.io) + local stop names.
 
 ## Run
+
 
 ```bash
 npm install
@@ -26,7 +46,7 @@ npm run fetch:gtfs           # uses 3 of your hourly 511 requests, then rebuilds
 
 ## Deploy
 
-Anything that runs a long-lived Node process works: `docker build -t wheres-my-muni . && docker run -p 3000:3000 -e FIVE11_API_KEY=... wheres-my-muni`, or Fly/Railway/Render from the Dockerfile. Set `FIVE11_API_KEY`.
+Anything that runs one long-lived Node process: Fly, Railway, Render, a $4 VPS, a Raspberry Pi. Use the Dockerfile or `npm start`, set `FIVE11_API_KEY`. Serverless/multi-region setups will blow through the 511 rate limit; don't.
 
 ## URL params
 
@@ -38,3 +58,7 @@ Anything that runs a long-lived Node process works: `docker build -t wheres-my-m
 - `GET /api/vehicles` — `{ feedTs, vehicles: [{ id, agency, route, dir, lat, lon, bearing, speed, ts, ... }] }`
 - `GET /api/bart` — per-station real-time departures
 - `GET /api/health`
+
+## License
+
+MIT

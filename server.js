@@ -80,7 +80,9 @@ async function poll511() {
     state.transit.error = String(err.message || err);
     console.error(new Date().toISOString(), '511 error', state.transit.error);
   } finally {
-    setTimeout(poll511, backoff511 || POLL_511_MS);
+    const wait = backoff511 || POLL_511_MS;
+    state.transit.nextPollAt = Date.now() + wait;
+    setTimeout(poll511, wait);
   }
 }
 
@@ -154,11 +156,12 @@ function synthesizeBart(stations) {
       if (seen.has(key)) continue; seen.add(key);
       const p = pointAlong(route.dirs[d].shape, cum, along);
       const ahead = pointAlong(route.dirs[d].shape, cum, Math.min(along + 80, cum[cum.length - 1]));
+      const speed = m > 0 ? Math.min(28, (seq[pos][1] - along) / (m * 60)) : 0; // implied m/s toward the next station
       trains.push({
         id: `BA:${route.short}:${d}:${abbr}:${m}`,
         agency: 'BA', route: rid, dir: +d, trip: null,
         lat: +p[1].toFixed(6), lon: +p[0].toFixed(6),
-        bearing: Math.round(bearingBetween(p, ahead)), speed: null,
+        bearing: Math.round(bearingBetween(p, ahead)), speed: +speed.toFixed(1),
         ts: Math.floor(Date.now() / 1000), stopSeq: null,
         status: m === 0 ? 'STOPPED_AT' : 'IN_TRANSIT_TO', stopId, occ: null,
         label: `${e.length}-car ${e.destination}`, estimated: true, nextStop: stopId, minutes: m, dest: e.destination,
@@ -222,7 +225,7 @@ const server = http.createServer((req, res) => {
   if (p === '/api/vehicles') {
     const t = state.transit, b = state.bart;
     return json(res, req, {
-      now: Date.now(), feedTs: t.feedTs, fetchedAt: t.fetchedAt, bartFetchedAt: b.fetchedAt,
+      now: Date.now(), feedTs: t.feedTs, fetchedAt: t.fetchedAt, nextPollAt: t.nextPollAt || null, pollMs: POLL_511_MS, bartFetchedAt: b.fetchedAt,
       vehicles: t.vehicles.concat(b.trains),
       errors: { transit: t.error, bart: b.error },
     }, 'public, max-age=10');

@@ -118,6 +118,8 @@
     map.addLayer({ id: 'stops-label', type: 'symbol', source: 'stops', layout: { 'text-field': ['get', 'name'], 'text-size': 12, 'text-offset': [0, 1.2], 'text-anchor': 'top', 'text-font': ['Noto Sans Bold'] }, paint: { 'text-color': '#fff', 'text-halo-color': '#0b0d12', 'text-halo-width': 1.5 } });
 
     // vehicles
+    map.addSource('trails', { type: 'geojson', data: empty() });
+    map.addLayer({ id: 'trails', type: 'line', source: 'trails', paint: { 'line-color': ['get', 'color'], 'line-width': ['interpolate', ['linear'], ['zoom'], 10, ['*', ['get', 'w'], 1.2], 14, ['*', ['get', 'w'], 2.6], 16, ['*', ['get', 'w'], 4.5]], 'line-opacity': ['get', 'op'], 'line-blur': 0.6 }, layout: { 'line-cap': 'round' } });
     map.addSource('vehicles', { type: 'geojson', data: empty() });
     map.addLayer({ id: 'veh-glow', type: 'circle', source: 'vehicles', paint: { 'circle-radius': ['interpolate', ['linear'], ['zoom'], 10, 5, 14, 12, 17, 18], 'circle-color': ['get', 'color'], 'circle-opacity': ['case', ['get', 'dim'], 0.05, 0.35], 'circle-blur': 1 } });
     map.addLayer({ id: 'veh-dot', type: 'circle', source: 'vehicles', paint: { 'circle-radius': ['interpolate', ['linear'], ['zoom'], 10, 2.6, 13, 4.5, 16, 8], 'circle-color': ['get', 'color'], 'circle-opacity': ['case', ['get', 'dim'], 0.18, 1], 'circle-stroke-color': '#0b0d12', 'circle-stroke-width': ['case', ['get', 'dim'], 0, 1.2] } });
@@ -134,68 +136,131 @@
     });
 
     await refreshVehicles();
-    setInterval(refreshVehicles, 15000);
+    setInterval(refreshVehicles, 10000);
     requestAnimationFrame(tick);
     readUrl();
   });
 
   // ---------------------------------------------------------------- vehicles
-  const anim = new Map(); // id -> {from:[lon,lat], to:[lon,lat], t0}
-  let animating = false;
+  // Each vehicle gets a "track": where it was when the feed last saw it, and how fast it was
+  // moving along its route line. Between feed updates (511 only lets us poll once a minute)
+  // we advance it along the line at that speed, then ease onto the real position when the
+  // next update lands. Trails go from the previous real position to the current one.
+  const tracks = new Map(); // id -> {dd, along0, speed, t0, from, prev, lastReal, capM}
+  let poll = { fetchedAt: 0, nextPollAt: 0, pollMs: 65000 };
+  const DEFAULT_SPEED = { bus: 0, rail: 0, bart: 14, caltrain: 18 };
+
+  function bearingOfShapeAt(dd, along) {
+    const a = pointAlong(dd.shape, dd.cum, Math.max(0, along - 20)), b = pointAlong(dd.shape, dd.cum, Math.min(dd.cum[dd.cum.length - 1], along + 20));
+    return (Math.atan2(Math.sin(rad(b[0] - a[0])) * Math.cos(rad(b[1])), Math.cos(rad(a[1])) * Math.sin(rad(b[1])) - Math.sin(rad(a[1])) * Math.cos(rad(b[1])) * Math.cos(rad(b[0] - a[0]))) * 180 / Math.PI + 360) % 360;
+  }
+  function makeTrack(v, r, nowT, prevTrack) {
+    const kind = kindOf(r);
+    let speed = v.speed != null ? v.speed : DEFAULT_SPEED[kind];
+    let best = null;
+    // project onto the route line; if direction unknown, pick the direction whose tangent matches the bearing
+    const dirs = v.dir != null && r.dirs[v.dir] ? [v.dir] : Object.keys(r.dirs).map(Number);
+    for (const d of dirs) {
+      const dd = dirData(r, d); const pr = projectAlong(dd.shape, dd.cum, [v.lon, v.lat]);
+      if (pr.off > 80) continue;
+      let score = pr.off;
+      if (dirs.length > 1 && v.bearing != null) { const diff = Math.abs(((bearingOfShapeAt(dd, pr.along) - v.bearing + 540) % 360) - 180); score += diff * 2; }
+      if (!best || score < best.score) best = { dd, along: pr.along, score };
+    }
+    const real = [v.lon, v.lat];
+    const from = prevTrack ? currentPos(prevTrack, nowT) : real;
+    const prev = prevTrack ? prevTrack.lastReal : null;
+    // if the vehicle hasn't moved since last update, it's stopped: don't extrapolate
+    if (prev && dist(prev, real) < 8) speed = 0;
+    return { dd: best ? best.dd : null, along0: best ? best.along : 0, speed: speed * 0.9, t0: nowT, from, real, prev, lastReal: real, off: best ? best.score : 999 };
+  }
+  function targetPos(tr, t) {
+    if (!tr.dd || tr.speed < 0.5) return tr.real;
+    const dt = Math.min(90, (t - tr.t0) / 1000);
+    const adv = Math.min(tr.speed * dt, 900);
+    const p = pointAlong(tr.dd.shape, tr.dd.cum, tr.along0 + adv);
+    // extrapolate relative to the real position (keeps the vehicle on its actual GPS point, not the snapped one)
+    const snapped = pointAlong(tr.dd.shape, tr.dd.cum, tr.along0);
+    return [tr.real[0] + (p[0] - snapped[0]), tr.real[1] + (p[1] - snapped[1])];
+  }
+  function currentPos(tr, t) {
+    const tgt = targetPos(tr, t);
+    const f = Math.min(1, (t - tr.t0) / 1800); if (f >= 1) return tgt;
+    const e = 1 - Math.pow(1 - f, 3);
+    return [tr.from[0] + (tgt[0] - tr.from[0]) * e, tr.from[1] + (tgt[1] - tr.from[1]) * e];
+  }
+
   async function refreshVehicles() {
     try {
       const j = await (await fetch('/api/vehicles', { cache: 'no-store' })).json();
-      const now = Date.now();
+      const changed = j.fetchedAt !== poll.fetchedAt;
+      poll = { fetchedAt: j.fetchedAt, nextPollAt: j.nextPollAt, pollMs: j.pollMs || 65000, feedTs: j.feedTs, now: j.now, errors: j.errors, clockSkew: Date.now() - j.now };
       const fresh = j.vehicles.filter(v => !v.ts || (j.now / 1000 - v.ts) < 480);
       const nowT = performance.now();
+      const ids = new Set();
       for (const v of fresh) {
-        const prev = anim.get(v.id);
-        const to = [v.lon, v.lat];
-        if (prev && (prev.to[0] !== to[0] || prev.to[1] !== to[1])) anim.set(v.id, { from: currentPos(prev, nowT), to, t0: nowT });
-        else if (!prev) anim.set(v.id, { from: to, to, t0: nowT - 5000 });
+        const r = routeById.get(v.route); if (!r) continue; ids.add(v.id);
+        const prev = tracks.get(v.id);
+        if (!prev) tracks.set(v.id, makeTrack(v, r, nowT - 5000, null));
+        else if (prev.lastReal[0] !== v.lon || prev.lastReal[1] !== v.lat || (v.estimated && changed)) tracks.set(v.id, makeTrack(v, r, nowT, prev));
       }
-      const ids = new Set(fresh.map(v => v.id)); for (const k of anim.keys()) if (!ids.has(k)) anim.delete(k);
-      vehicles = fresh; lastFetched = j.fetchedAt || now; animating = true;
+      for (const k of tracks.keys()) if (!ids.has(k)) tracks.delete(k);
+      vehicles = fresh;
       const bj = await (await fetch('/api/bart', { cache: 'no-store' })).json(); bartEtd = bj.stations || {};
-      updateStatus(j);
-      renderVehicles();
+      updateStatus();
       if (activeOpt) renderOptions();
     } catch (e) { console.warn('refresh failed', e); }
   }
-  function currentPos(a, t) {
-    const f = Math.min(1, (t - a.t0) / 1500); const e = 1 - Math.pow(1 - f, 3);
-    return [a.from[0] + (a.to[0] - a.from[0]) * e, a.from[1] + (a.to[1] - a.from[1]) * e];
-  }
+  let lastRender = 0;
   function tick(t) {
-    if (animating) {
-      let still = false; for (const a of anim.values()) if (t - a.t0 < 1500) { still = true; break; }
-      renderVehicles(t); if (!still) animating = false;
-    }
+    if (t - lastRender > 66) { renderVehicles(t); lastRender = t; }
+    // breathing glow
+    if (map.getLayer('veh-glow')) map.setPaintProperty('veh-glow', 'circle-opacity', ['case', ['get', 'dim'], 0.04, 0.28 + 0.12 * Math.sin(t / 900)]);
+    if (map.getLayer('veh-ring')) map.setPaintProperty('veh-ring', 'circle-radius', 13 + 4 * Math.sin(t / 350));
+    if ((t | 0) % 1000 < 70) updateStatus();
     requestAnimationFrame(tick);
   }
   function renderVehicles(t = performance.now()) {
     if (!map.getSource('vehicles')) return;
     const mine = new Set(activeOpt ? activeOpt.approaching.map(a => a.v.id) : []);
     const hlRoutes = activeOpt ? new Set(activeOpt.legs.map(l => l.route.id)) : null;
-    const fc = empty();
+    const fc = empty(), trails = empty();
     for (const v of vehicles) {
       const r = routeById.get(v.route); if (!r) continue;
       const kind = kindOf(r); if (!kinds[kind]) continue;
-      const a = anim.get(v.id); const p = a ? currentPos(a, t) : [v.lon, v.lat];
-      const props = { id: v.id, color: r.color, short: r.short, kind, dim: !!(hlRoutes && !hlRoutes.has(r.id)), mine: mine.has(v.id) };
+      const tr = tracks.get(v.id); const p = tr ? currentPos(tr, t) : [v.lon, v.lat];
+      const dim = !!(hlRoutes && !hlRoutes.has(r.id));
+      const props = { id: v.id, color: r.color, short: r.short, kind, dim, mine: mine.has(v.id) };
       if (v.bearing != null && (v.speed == null || v.speed > 0.5 || v.estimated)) props.bearing = v.bearing;
       fc.features.push({ type: 'Feature', properties: props, geometry: { type: 'Point', coordinates: p } });
+      if (tr && tr.prev && !dim) {
+        const d = dist(tr.prev, p);
+        if (d > 15 && d < 2500) { // comet tail: 3 segments, brighter + thicker toward the vehicle
+          const a = tr.prev, b = p; const N = 3;
+          for (let i = 0; i < N; i++) {
+            const c0 = [a[0] + (b[0] - a[0]) * i / N, a[1] + (b[1] - a[1]) * i / N], c1 = [a[0] + (b[0] - a[0]) * (i + 1) / N, a[1] + (b[1] - a[1]) * (i + 1) / N];
+            trails.features.push({ type: 'Feature', properties: { color: r.color, op: 0.18 + 0.24 * i, w: 0.6 + 0.4 * i }, geometry: { type: 'LineString', coordinates: [c0, c1] } });
+          }
+        }
+      }
     }
     map.getSource('vehicles').setData(fc);
+    map.getSource('trails').setData(trails);
   }
-  function updateStatus(j) {
+  function updateStatus() {
+    if (!poll.fetchedAt) return;
     const shown = vehicles.filter(v => routeById.has(v.route));
     const n = { bus: 0, rail: 0, bart: 0, caltrain: 0 };
     for (const v of shown) n[kindOf(routeById.get(v.route))]++;
-    const age = Math.max(0, Math.round((Date.now() - (j.feedTs * 1000 || j.fetchedAt)) / 1000));
-    let txt = `<b>${shown.length}</b> vehicles moving · ${n.bus} buses · ${n.rail} Muni trains · ${n.bart} BART · ${n.caltrain} Caltrain · <span class="pulse"></span>updated ${age < 5 ? 'just now' : age + 's ago'}`;
-    if (j.errors?.transit) txt += ` · <span style="color:#ff8a8a">Muni feed: ${esc(j.errors.transit)}</span>`;
+    const serverNow = Date.now() - (poll.clockSkew || 0);
+    const age = Math.max(0, Math.round((serverNow - poll.fetchedAt) / 1000));
+    const remaining = poll.nextPollAt ? Math.max(0, poll.nextPollAt - serverNow) : 0;
+    const frac = poll.pollMs ? 1 - remaining / poll.pollMs : 0;
+    let txt = `<span class="live"><span class="pulse"></span>LIVE</span><b>${shown.length}</b> vehicles · ${n.bus} buses · ${n.rail} Muni trains · ${n.bart} BART · ${n.caltrain} Caltrain
+      <span class="upd" title="511 lets us pull positions once a minute; between pulls vehicles keep moving at their last known speed">feed ${age}s ago · next in ${Math.ceil(remaining / 1000)}s</span>`;
+    if (poll.errors?.transit) txt += ` · <span style="color:#ff8a8a">Muni feed: ${esc(poll.errors.transit)}</span>`;
     $('#count').innerHTML = txt;
+    $('#bar').style.width = (Math.max(0, Math.min(1, frac)) * 100).toFixed(1) + '%';
   }
   function showVehiclePopup(f, lngLat) {
     const v = vehicles.find(x => x.id === f.properties.id); const r = v && routeById.get(v.route); if (!r) return;

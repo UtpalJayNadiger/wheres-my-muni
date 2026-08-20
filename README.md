@@ -22,7 +22,8 @@ Or with Docker: `docker build -t wheres-my-muni . && docker run -p 3000:3000 -e 
 - **One Node process, no database.** It polls 511.org's regional GTFS-Realtime vehicle positions feed once every 65s (511 caps a token at **60 requests/hour**, so never fetch per-user or per-region), keeps the snapshot in memory and serves it to every browser from `/api/vehicles`.
 - **Muni + Caltrain** positions are real. Between polls the browser dead-reckons each vehicle along its route line at its last reported speed, then eases onto the real position when the next poll lands.
 - **BART** publishes no vehicle positions, so the server places trains on the line from BART's real-time arrival estimates for every station (every 30s) using scheduled segment times. Labeled "estimated" in the UI; the planner uses BART's real minutes when you board at a BART station.
-- **Planner**: nearest stops within a short walk of both points → direct lines (and one-transfer options only when they're clearly faster), ETAs from vehicle position + schedule.
+- **Planner**: nearest stops within a short walk of both points → direct lines (and one-transfer options only when they're clearly faster), estimated walking time on both ends, and ETAs from vehicle position + schedule.
+- **Arrival watch**: tap one specific upcoming prediction—not just a route—to keep that exact vehicle highlighted with a live arrival countdown. “Tell me when to go” uses a 90-second boarding buffer and browser notifications when permission is granted, with an in-app fallback. Keep the page open while an alert is armed.
 - Map: [MapLibre GL](https://maplibre.org) + [OpenFreeMap](https://openfreemap.org) dark tiles (no key). Geocoding: [Photon](https://photon.komoot.io) + local stop names.
 
 ## Run

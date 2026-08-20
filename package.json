@@ -5,6 +5,8 @@
   "main": "server.js",
   "scripts": {
     "start": "node server.js",
+    "test": "node --test public/planner-core.test.js deploy/verify.test.mjs",
+    "test:unit": "node --test public/planner-core.test.js",
     "build:network": "node scripts/build-network.js",
     "fetch:gtfs": "bash scripts/fetch-gtfs.sh"
   },

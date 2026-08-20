@@ -3,8 +3,11 @@ const test = require('node:test');
 
 const {
   BOARDING_BUFFER_S,
+  WATCH_MATCH_WINDOW_MS,
   estimateWalk,
+  findWatchCandidate,
   leaveInSeconds,
+  makeWatchTarget,
   makeWatchSelection,
   matchWatchedCandidate,
   shouldFireGoAlert,
@@ -46,6 +49,22 @@ test('keeps watching the exact selected Muni vehicle when predictions reorder', 
   assert.equal(matchWatchedCandidate(watch, reordered), reordered[1]);
 });
 
+test('starts watching the rendered arrival even when the display order changes before click', () => {
+  const now = 1_700_000_000_000;
+  const rendered = [
+    { v: { id: 'SF:F:first' }, eta: 5 * 60 },
+    { v: { id: 'SF:F:chosen' }, eta: 10 * 60 },
+  ];
+  const clickedTarget = makeWatchTarget(rendered[1], now);
+  const recomputed = [
+    { v: { id: 'SF:F:surprise' }, eta: 1 * 60 },
+    { v: { id: 'SF:F:first' }, eta: 4 * 60 },
+    { v: { id: 'SF:F:chosen' }, eta: 9 * 60 },
+  ];
+
+  assert.equal(findWatchCandidate(clickedTarget, recomputed), recomputed[2]);
+});
+
 test('matches a selected BART prediction by destination and arrival window', () => {
   const now = 1_700_000_000_000;
   const watch = makeWatchSelection({
@@ -68,7 +87,26 @@ test('matches a selected BART prediction by destination and arrival window', () 
     },
   ];
 
+  assert.equal(WATCH_MATCH_WINDOW_MS, 4 * 60 * 1000);
   assert.equal(matchWatchedCandidate(watch, candidates), candidates[1]);
+});
+
+test('does not pivot a BART watch to a later train with the same public identity', () => {
+  const now = 1_700_000_000_000;
+  const watch = makeWatchSelection({
+    v: { id: 'BA:Yellow:0:POWL:10' },
+    eta: 10 * 60,
+    watchIdentity: 'BA:Yellow|0|ANTC|10|2',
+    arrivesAt: now + 10 * 60 * 1000,
+  }, { routeId: 'BA:Yellow', direction: 0 }, now);
+  const laterTrain = {
+    v: { id: 'BA:Yellow:0:POWL:26' },
+    eta: 26 * 60,
+    watchIdentity: 'BA:Yellow|0|ANTC|10|2',
+    arrivesAt: now + 26 * 60 * 1000,
+  };
+
+  assert.equal(matchWatchedCandidate(watch, [laterTrain]), null);
 });
 
 test('fires an armed go alert once when the leave threshold is reached', () => {

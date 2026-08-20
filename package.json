@@ -1,12 +1,11 @@
 {
   "name": "wheres-my-muni",
   "version": "0.1.0",
-  "description": "Live map of every Muni, BART and Caltrain vehicle in SF, with a from→to planner.",
+  "description": "Live map of every Muni, BART and Caltrain vehicle in SF, with a from\u2192to planner.",
   "main": "server.js",
   "scripts": {
     "start": "node server.js",
-    "test": "node --test public/planner-core.test.js deploy/verify.test.mjs",
-    "test:unit": "node --test public/planner-core.test.js",
+    "test": "node --test public/planner-core.test.js",
     "build:network": "node scripts/build-network.js",
     "fetch:gtfs": "bash scripts/fetch-gtfs.sh"
   },

@@ -5,9 +5,18 @@
 (() => {
   const $ = s => document.querySelector(s);
   const SF = [-122.431, 37.773];
-  const WALK_MPS = 1.3;
+  const BASE_TITLE = document.title;
+  const {
+    WALK_MPS,
+    estimateWalk,
+    leaveInSeconds,
+    makeWatchTarget,
+    makeWatchSelection,
+    findWatchCandidate,
+    matchWatchedCandidate,
+    shouldFireGoAlert,
+  } = window.MuniPlanner;
   const MAX_WALK_M = 700;
-  const KIND_COLORS = { bus: '#3d8ee0', rail: '#f2b134', bart: '#37c3f0', caltrain: '#ff4d5e' };
 
   // ---------------------------------------------------------------- geometry
   const R = 6371000;
@@ -49,12 +58,20 @@
   const dirCache = new Map(); // "routeId|d" -> {shape, cum, stops}
   let vehicles = [];         // latest from server
   let bartEtd = {};          // abbr -> estimates
+  let bartFetchedAt = 0;     // server timestamp for the current BART ETD snapshot
   let bartAbbrOf = {};       // stopId -> abbr
   const kinds = { bus: true, rail: true, bart: true, caltrain: true };
   let origin = null, dest = null; // {name, lon, lat}
   let options = [];          // planner options
   let activeOpt = null;
-  let lastFetched = 0;
+  let watched = null;        // one exact upcoming vehicle prediction
+  let swRegistration = null;
+
+  if ('serviceWorker' in navigator) {
+    navigator.serviceWorker.register('/sw.js').then(registration => {
+      swRegistration = registration;
+    }).catch(error => console.warn('notification service worker unavailable', error));
+  }
 
   function kindOf(route) {
     if (route.agency === 'BA') return 'bart';
@@ -92,12 +109,46 @@
   }
 
   const empty = () => ({ type: 'FeatureCollection', features: [] });
+  let networkPromise = null;
+  let appBooted = false;
+
+  function loadNetwork() {
+    if (!networkPromise) {
+      networkPromise = fetch('/data/network.json').then(response => {
+        if (!response.ok) throw new Error(`Network data failed: HTTP ${response.status}`);
+        return response.json();
+      }).then(data => {
+        net = data;
+        for (const route of net.routes) routeById.set(route.id, route);
+        for (const [abbr, stopId] of Object.entries(net.bartAbbr || {})) bartAbbrOf[stopId] = abbr;
+        return net;
+      }).catch(error => {
+        networkPromise = null;
+        throw error;
+      });
+    }
+    return networkPromise;
+  }
+
+  async function bootstrapApp() {
+    if (appBooted) return;
+    appBooted = true;
+    try {
+      await loadNetwork();
+      await refreshVehicles();
+      setInterval(refreshVehicles, 10000);
+      requestAnimationFrame(tick);
+      readUrl();
+    } catch (error) {
+      appBooted = false;
+      $('#count').textContent = `Could not load transit data: ${error.message}`;
+      console.error('app bootstrap failed', error);
+    }
+  }
 
   map.on('load', async () => {
+    await loadNetwork();
     map.addImage('chevron', chevronImage(), { sdf: true });
-    net = await (await fetch('/data/network.json')).json();
-    for (const r of net.routes) routeById.set(r.id, r);
-    for (const [abbr, sid] of Object.entries(net.bartAbbr || {})) bartAbbrOf[sid] = abbr;
 
     // route lines
     const lines = empty();
@@ -135,11 +186,11 @@
       new maplibregl.Popup({ offset: 10 }).setLngLat(e.lngLat).setHTML(`<div class="popup"><b>${esc(f.properties.name)}</b><div class="sub">${esc(f.properties.role)}</div></div>`).addTo(map);
     });
 
-    await refreshVehicles();
-    setInterval(refreshVehicles, 10000);
-    requestAnimationFrame(tick);
-    readUrl();
+    if (activeOpt) selectOption(options.indexOf(activeOpt));
+    else renderVehicles();
   });
+
+  void bootstrapApp();
 
   // ---------------------------------------------------------------- vehicles
   // Each vehicle gets a "track": where it was when the feed last saw it, and how fast it was
@@ -189,6 +240,9 @@
     const e = 1 - Math.pow(1 - f, 3);
     return [tr.from[0] + (tgt[0] - tr.from[0]) * e, tr.from[1] + (tgt[1] - tr.from[1]) * e];
   }
+  function serverTimeToClientTime(ts) {
+    return ts ? ts + (poll.clockSkew || 0) : Date.now();
+  }
 
   async function refreshVehicles() {
     try {
@@ -206,23 +260,31 @@
       }
       for (const k of tracks.keys()) if (!ids.has(k)) tracks.delete(k);
       vehicles = fresh;
-      const bj = await (await fetch('/api/bart', { cache: 'no-store' })).json(); bartEtd = bj.stations || {};
+      const bj = await (await fetch('/api/bart', { cache: 'no-store' })).json();
+      bartEtd = bj.stations || {};
+      bartFetchedAt = bj.fetchedAt || j.bartFetchedAt || 0;
       updateStatus();
       if (activeOpt) renderOptions();
+      if (watched) refreshWatch();
     } catch (e) { console.warn('refresh failed', e); }
   }
   let lastRender = 0;
+  let lastWatchRender = 0;
   function tick(t) {
     if (t - lastRender > 66) { renderVehicles(t); lastRender = t; }
     // breathing glow
-    if (map.getLayer('veh-glow')) map.setPaintProperty('veh-glow', 'circle-opacity', ['case', ['get', 'dim'], 0.04, 0.28 + 0.12 * Math.sin(t / 900)]);
-    if (map.getLayer('veh-ring')) map.setPaintProperty('veh-ring', 'circle-radius', 13 + 4 * Math.sin(t / 350));
+    if (map.isStyleLoaded()) {
+      if (map.getLayer('veh-glow')) map.setPaintProperty('veh-glow', 'circle-opacity', ['case', ['get', 'dim'], 0.04, 0.28 + 0.12 * Math.sin(t / 900)]);
+      if (map.getLayer('veh-ring')) map.setPaintProperty('veh-ring', 'circle-radius', 13 + 4 * Math.sin(t / 350));
+    }
     if ((t | 0) % 1000 < 70) updateStatus();
+    if (watched && t - lastWatchRender >= 1000) { renderWatcher(); lastWatchRender = t; }
     requestAnimationFrame(tick);
   }
   function renderVehicles(t = performance.now()) {
     if (!map.getSource('vehicles')) return;
-    const mine = new Set(activeOpt ? activeOpt.approaching.map(a => a.v.id) : []);
+    const watchedCandidate = watched && !watched.lost ? watched.candidate : null;
+    const mine = new Set(watchedCandidate ? [watchedCandidate.v.id] : (activeOpt ? activeOpt.approaching.map(a => a.v.id) : []));
     const hlRoutes = activeOpt ? new Set(activeOpt.legs.map(l => l.route.id)) : null;
     const fc = empty(), trails = empty();
     for (const v of vehicles) {
@@ -387,6 +449,7 @@
     return m;
   }
   function plan() {
+    stopWatching(true);
     activeOpt = null; options = [];
     clearMarkers();
     if (origin) markers.push(new maplibregl.Marker({ color: '#34d399' }).setLngLat([origin.lon, origin.lat]).addTo(map));
@@ -430,21 +493,32 @@
     const seen = new Set(); options = options.filter(o => { const k = o.legs.map(l => l.route.id).join('>'); if (seen.has(k)) return false; seen.add(k); return true; });
     for (const o of options) o.approaching = computeApproaching(o);
     options.sort((x, y) => ((y.approaching.length ? 1 : 0) - (x.approaching.length ? 1 : 0)) || (x.total - y.total));
-    renderOptions(true);
+    renderOptions();
     if (options.length) selectOption(0); else { setHighlight([]); fitTo([[origin.lon, origin.lat], [dest.lon, dest.lat]]); }
   }
   function makeOption(legs) {
     const L = legs.map(l => { const route = net.routes[l.ri]; const dd = dirData(route, l.dir); return { route, dir: l.dir, dd, on: l.on, off: l.off, ride: dd.stops[l.off.pos][2] - dd.stops[l.on.pos][2] }; });
-    const walk = L[0].on.walk + L[L.length - 1].off.walk + (L.length > 1 ? L[1].on.walk : 0);
+    const walking = {
+      toStation: estimateWalk(L[0].on.walk),
+      fromStation: estimateWalk(L[L.length - 1].off.walk),
+      transfer: estimateWalk(L.length > 1 ? L[1].on.walk : 0),
+    };
+    const walk = walking.toStation.routeDistanceM + walking.fromStation.routeDistanceM + walking.transfer.routeDistanceM;
+    const walkSeconds = walking.toStation.seconds + walking.fromStation.seconds + walking.transfer.seconds;
     const ride = L.reduce((s, l) => s + l.ride, 0);
     const kind = kindOf(L[0].route);
     const wait = kind === 'bus' ? 420 : 300;
-    return { legs: L, walk, ride, total: walk / WALK_MPS + ride + wait * L.length, approaching: [] };
+    return { legs: L, walk, walkSeconds, walking, ride, total: walkSeconds + ride + wait * L.length, approaching: [] };
   }
-  function computeApproaching(opt) {
+  function limited(candidates, limit) {
+    const sorted = candidates.sort((a, b) => a.eta - b.eta);
+    return limit == null ? sorted : sorted.slice(0, limit);
+  }
+  function computeApproaching(opt, { limit = 4 } = {}) {
     const leg = opt.legs[0]; const { route, dir, dd, on } = leg;
     const boardAlong = dd.stops[on.pos][1], boardSec = dd.stops[on.pos][2];
     const out = [];
+    const observedAt = route.agency === 'BA' && bartFetchedAt ? serverTimeToClientTime(bartFetchedAt) : Date.now();
     // BART: use real arrival estimates at the boarding station
     if (route.agency === 'BA') {
       const abbr = bartAbbrOf[net.stops[on.si].id]; const list = bartEtd[abbr] || [];
@@ -454,27 +528,44 @@
         const destStop = net.bartAbbr[e.destAbbr]; const di = destStop != null ? stopIndexOf(destStop) : null;
         const pd = di != null ? dd.stops.findIndex(s => s[0] === di) : -1;
         const ok = pd > on.pos || (pd < 0 && ((e.direction === 'North') === (dir === 0)));
-        if (ok) out.push({ v: { id: `BA:${route.short}:${dir}:${abbr}:${e.minutes}` }, eta: e.minutes * 60, real: true, away: null, label: `${e.length}-car → ${e.destination}` });
+        if (ok) {
+          const eta = e.minutes * 60;
+          out.push({
+            v: { id: `BA:${route.short}:${dir}:${abbr}:${e.minutes}` },
+            eta,
+            real: true,
+            away: null,
+            label: `${e.length}-car → ${e.destination}`,
+            watchIdentity: `${route.id}|${dir}|${e.destAbbr}|${e.length || ''}|${e.platform || ''}`,
+            arrivesAt: observedAt + eta * 1000,
+          });
+        }
       }
-      return out.sort((a, b) => a.eta - b.eta).slice(0, 4);
+      return limited(out, limit);
     }
     const boardStop = net.stops[on.si];
     const isTerminal = on.pos === 0 || boardAlong < 400;
     for (const v of vehicles) {
       if (v.route !== route.id) continue;
-      const dStop = dist([v.lon, v.lat], [boardStop.lon, boardStop.lat]);
-      if (dStop < 90) { out.push({ v, eta: 30, away: dStop, real: false, atStop: true }); continue; } // sitting at the stop
-      if (isTerminal && dStop < 600) { out.push({ v, eta: dStop / 4 + 90, away: dStop, real: false }); continue; } // laying over / turning at the terminal
+      const track = tracks.get(v.id);
+      const position = track ? currentPos(track, performance.now()) : [v.lon, v.lat];
+      const dStop = dist(position, [boardStop.lon, boardStop.lat]);
+      if (dStop < 90) { out.push({ v, eta: 30, away: dStop, real: false, atStop: true, arrivesAt: observedAt + 30_000 }); continue; } // sitting at the stop
+      if (isTerminal && dStop < 600) {
+        const eta = dStop / 4 + 90;
+        out.push({ v, eta, away: dStop, real: false, arrivesAt: observedAt + eta * 1000 });
+        continue;
+      } // laying over / turning at the terminal
       if (v.dir != null && v.dir !== dir) continue;
-      const pr = projectAlong(dd.shape, dd.cum, [v.lon, v.lat]);
+      const pr = projectAlong(dd.shape, dd.cum, position);
       if (pr.off > 120) continue; // not on this direction's shape
       if (pr.along > boardAlong - 25) continue; // already passed
       const eta = Math.max(0, (boardSec - secAt(dd, pr.along)) * 1.1 + 20);
-      out.push({ v, eta, away: boardAlong - pr.along, real: false });
+      out.push({ v, eta, away: boardAlong - pr.along, real: false, arrivesAt: observedAt + eta * 1000 });
     }
-    return out.sort((a, b) => a.eta - b.eta).slice(0, 4);
+    return limited(out, limit);
   }
-  function renderOptions(fresh) {
+  function renderOptions() {
     const box = $('#results');
     box.classList.remove('hidden');
     if (!options.length) { box.innerHTML = `<div class="empty">No direct Muni/BART/Caltrain line found within a ${Math.round(MAX_WALK_M / 1609 * 10) / 10} mi walk of both places. Try nudging one end to a bigger street.</div>`; return; }
@@ -484,15 +575,31 @@
       const first = o.approaching[0];
       const legHtml = o.legs.map((l, j) => `${j ? '<span class="arrow">→</span>' : ''}<span class="rbadge" style="background:${l.route.color};color:${l.route.text}">${esc(l.route.short)}</span>`).join('');
       const towards = o.legs.map(l => `<em>${esc(l.route.short)}</em> toward ${esc(l.dd.headsign)}`).join(', then ');
-      const stopsTxt = `board at <em>${esc(net.stops[o.legs[0].on.si].name)}</em> (${fmtDist(o.legs[0].on.walk)} walk)${o.legs.length > 1 ? `, change at <em>${esc(net.stops[o.legs[1].on.si].name)}</em>` : ''}, off at <em>${esc(net.stops[o.legs[o.legs.length - 1].off.si].name)}</em> (${fmtDist(o.legs[o.legs.length - 1].off.walk)} walk)`;
-      const live = o.approaching.length ? o.approaching.map((a, k) => `<span class="${k ? '' : 'first'}">${a.atStop ? 'at the stop now' : `${a.real ? '' : '~'}${fmtMin(a.eta)}${a.away != null ? ` · ${fmtDist(a.away)} away` : ''}`}</span>`).join('') : `<span>no ${esc(o.legs[0].route.short)} heading this way right now</span>`;
+      const firstStop = net.stops[o.legs[0].on.si];
+      const lastStop = net.stops[o.legs[o.legs.length - 1].off.si];
+      const transfer = o.legs.length > 1 ? `, change at <em>${esc(net.stops[o.legs[1].on.si].name)}</em> (${o.walking.transfer.minutes} min walk)` : '';
+      const stopsTxt = `walk <strong>~${o.walking.toStation.minutes} min</strong> to <em>${esc(firstStop.name)}</em> (${fmtDist(o.walking.toStation.routeDistanceM)})${transfer}, off at <em>${esc(lastStop.name)}</em>, then walk <strong>~${o.walking.fromStation.minutes} min</strong> to your destination (${fmtDist(o.walking.fromStation.routeDistanceM)})`;
+      const live = o.approaching.length ? o.approaching.map((a, k) => {
+        const isWatching = Boolean(watched && matchWatchedCandidate(watched, [a]));
+        const label = a.atStop ? 'at the stop now' : `${a.real ? '' : '~'}${fmtMin(a.eta)}${a.away != null ? ` · ${fmtDist(a.away)} away` : ''}`;
+        const target = makeWatchTarget(a);
+        return `<button type="button" class="arrival ${k ? '' : 'first'} ${isWatching ? 'watching' : ''}" data-option="${i}" data-vehicle-id="${esc(target.vehicleId)}" data-watch-identity="${esc(target.watchIdentity || '')}" data-arrives-at="${target.targetArrivalAt}" aria-label="Watch the ${esc(o.legs[0].route.short)} arriving ${esc(label)}">${isWatching ? '<i></i>' : ''}${label}</button>`;
+      }).join('') : `<span class="empty-live">no ${esc(o.legs[0].route.short)} heading this way right now</span>`;
       html.push(`<div class="opt ${activeOpt === o ? 'active' : ''}" data-i="${i}">
         <div class="row">${legHtml}<span class="eta"><b>${first ? (first.real ? '' : '~') + fmtMin(first.eta) : '—'}</b><small>${first ? (first.real ? 'next train' : 'next, est.') : 'nothing live'} · ${Math.round(o.ride / 60)} min ride</small></span></div>
         <div class="meta">${towards}<br>${stopsTxt}</div>
-        <div class="live">${live}</div></div>`);
+        <div class="arrival-list"><span class="arrival-label">Choose a specific arrival to watch</span>${live}</div></div>`);
     });
     box.innerHTML = html.join('');
     box.querySelectorAll('.opt').forEach(el => el.addEventListener('click', () => selectOption(+el.dataset.i)));
+    box.querySelectorAll('.arrival').forEach(el => el.addEventListener('click', event => {
+      event.stopPropagation();
+      startWatching(+el.dataset.option, {
+        vehicleId: el.dataset.vehicleId,
+        watchIdentity: el.dataset.watchIdentity || null,
+        targetArrivalAt: Number(el.dataset.arrivesAt) || null,
+      });
+    }));
   }
   function selectOption(i) {
     activeOpt = options[i]; if (!activeOpt) return;
@@ -513,15 +620,180 @@
     walk.push({ type: 'Feature', geometry: { type: 'LineString', coordinates: [[origin.lon, origin.lat], [firstOn.lon, firstOn.lat]] } });
     walk.push({ type: 'Feature', geometry: { type: 'LineString', coordinates: [[lastOff.lon, lastOff.lat], [dest.lon, dest.lat]] } });
     if (activeOpt.legs.length > 1) { const x = net.stops[activeOpt.legs[0].off.si], y = net.stops[activeOpt.legs[1].on.si]; walk.push({ type: 'Feature', geometry: { type: 'LineString', coordinates: [[x.lon, x.lat], [y.lon, y.lat]] } }); }
-    map.getSource('highlight').setData({ type: 'FeatureCollection', features: feats });
-    map.getSource('stops').setData({ type: 'FeatureCollection', features: stops });
-    map.getSource('walk').setData({ type: 'FeatureCollection', features: walk });
+    if (map.getSource('highlight')) {
+      map.getSource('highlight').setData({ type: 'FeatureCollection', features: feats });
+      map.getSource('stops').setData({ type: 'FeatureCollection', features: stops });
+      map.getSource('walk').setData({ type: 'FeatureCollection', features: walk });
+    }
     // include approaching vehicles in view
     for (const a of activeOpt.approaching) if (a.v.lon) bounds.push([a.v.lon, a.v.lat]);
     fitTo(bounds);
     renderVehicles();
     updateShare();
   }
+
+  // ---------------------------------------------------------------- exact vehicle watch + go alert
+  function startWatching(optionIndex, target) {
+    const option = options[optionIndex];
+    if (!option) return;
+    const candidates = computeApproaching(option, { limit: null });
+    const candidate = findWatchCandidate(target, candidates);
+    if (!candidate) return toast('That vehicle is no longer in the live feed');
+
+    selectOption(optionIndex);
+    const selection = makeWatchSelection(candidate, {
+      routeId: option.legs[0].route.id,
+      direction: option.legs[0].dir,
+    });
+    watched = {
+      ...selection,
+      option,
+      optionIndex,
+      candidate,
+      lost: false,
+      alertMode: null,
+    };
+    $('#panel').classList.add('watch-mode');
+    renderOptions();
+    refreshWatch();
+    focusWatchedVehicle();
+  }
+
+  function refreshWatch() {
+    if (!watched) return;
+    const candidate = matchWatchedCandidate(watched, computeApproaching(watched.option, { limit: null }));
+    if (candidate) {
+      watched.candidate = candidate;
+      watched.vehicleId = candidate.v.id;
+      watched.targetArrivalAt = candidate.arrivesAt || Date.now() + candidate.eta * 1000;
+      watched.lost = false;
+    } else {
+      watched.lost = true;
+    }
+    renderWatcher();
+    renderVehicles();
+    updateShare();
+  }
+
+  function renderWatcher() {
+    if (!watched) return;
+    const watcher = $('#watcher');
+    const { option, candidate } = watched;
+    const route = option.legs[0].route;
+    const boardStop = net.stops[option.legs[0].on.si];
+    const lastStop = net.stops[option.legs[option.legs.length - 1].off.si];
+    const etaSeconds = Math.max(0, Math.round((watched.targetArrivalAt - Date.now()) / 1000));
+    const secondsUntilLeave = leaveInSeconds(etaSeconds, option.walking.toStation.seconds);
+    if (shouldFireGoAlert(watched, secondsUntilLeave)) fireGoAlert();
+
+    const etaText = candidate?.atStop || etaSeconds < 45 ? 'now' : `${candidate?.real ? '' : '~'}${Math.max(1, Math.ceil(etaSeconds / 60))} min`;
+    const leaveText = secondsUntilLeave <= 0 ? 'Go now' : `Leave in ${secondsUntilLeave < 60 ? '<1' : Math.ceil(secondsUntilLeave / 60)} min`;
+    const progress = Math.max(3, Math.min(100, 100 * (1 - etaSeconds / Math.max(1, watched.initialEta))));
+    const away = candidate?.away != null ? `${fmtDist(candidate.away)} from ${boardStop.name}` : (candidate?.label || `toward ${option.legs[0].dd.headsign}`);
+    const alertText = watched.alertFired ? 'Go now — head to the stop' : watched.alertArmed ? `Alert set · ${leaveText}` : 'Tell me when to go';
+    const notificationNote = watched.alertMode === 'browser'
+      ? 'Browser notification armed. Keep this page open.'
+      : watched.alertMode === 'in-app' ? 'Browser notifications are blocked; the in-app alert is armed.' : 'Get an alert 90 seconds before your walk to the stop.';
+
+    watcher.classList.remove('hidden');
+    watcher.classList.toggle('go-now', watched.alertFired);
+    watcher.innerHTML = `<div class="watch-head"><span class="watch-live"><i></i>WATCHING LIVE</span><button id="stop-watch" type="button" aria-label="Stop watching this vehicle">×</button></div>
+      <div class="watch-route">
+        <span class="watch-badge" style="background:${route.color};color:${route.text}">${esc(route.short)}</span>
+        <span class="watch-toward"><strong>${esc(route.short)} toward ${esc(option.legs[0].dd.headsign)}</strong><small>${esc(away)}</small></span>
+        <span class="watch-eta"><strong>${etaText}</strong><small>estimated arrival</small></span>
+      </div>
+      <div class="watch-progress" aria-hidden="true"><span style="width:${progress.toFixed(1)}%;background:${route.color}"></span></div>
+      ${watched.lost ? '<div class="watch-stale">Live signal is temporarily stale; keeping the selected arrival window.</div>' : ''}
+      <div class="watch-steps">
+        <span><small>Walk to ${esc(boardStop.name)}</small><strong>~${option.walking.toStation.minutes} min</strong></span>
+        <span class="leave ${secondsUntilLeave <= 0 ? 'now' : ''}"><small>${secondsUntilLeave <= 0 ? 'Vehicle is due' : 'With a 90 sec buffer'}</small><strong>${leaveText}</strong></span>
+        <span><small>From ${esc(lastStop.name)} to destination</small><strong>~${option.walking.fromStation.minutes} min walk</strong></span>
+      </div>
+      <button id="go-alert" type="button" class="go-alert ${watched.alertArmed ? 'armed' : ''}">${watched.alertFired ? '→' : '🔔'} ${alertText}</button>
+      <p class="notification-note">${notificationNote}</p>`;
+    $('#stop-watch').addEventListener('click', () => stopWatching());
+    $('#go-alert').addEventListener('click', armGoAlert);
+    document.title = `${leaveText} · ${route.short} ${etaText} away`;
+  }
+
+  async function armGoAlert() {
+    if (!watched || watched.alertFired) return;
+    if (watched.alertArmed) {
+      watched.alertArmed = false;
+      watched.alertMode = null;
+      renderWatcher();
+      return toast('Go alert turned off');
+    }
+
+    let browserGranted = false;
+    if ('Notification' in window) {
+      try {
+        const permission = Notification.permission === 'default' ? await Notification.requestPermission() : Notification.permission;
+        browserGranted = permission === 'granted';
+      } catch (error) {
+        console.warn('notification permission unavailable', error);
+      }
+    }
+    if (!watched) return;
+    watched.alertArmed = true;
+    watched.alertMode = browserGranted ? 'browser' : 'in-app';
+    renderWatcher();
+    toast(browserGranted ? 'We’ll notify you when it’s time to walk' : 'In-app go alert armed');
+  }
+
+  function fireGoAlert() {
+    if (!watched || watched.alertFired) return;
+    watched.alertFired = true;
+    const route = watched.option.legs[0].route;
+    const stop = net.stops[watched.option.legs[0].on.si];
+    toast(`Go now for the ${route.short} at ${stop.name}`);
+    if (navigator.vibrate) navigator.vibrate([180, 80, 180]);
+    if (watched.alertMode === 'browser') void sendGoNotification(route, stop);
+  }
+
+  async function sendGoNotification(route, stop) {
+    const title = `Go now for the ${route.short}`;
+    const options = {
+      body: `Start walking to ${stop.name}. Your selected vehicle is almost there.`,
+      tag: `muni-go-${route.id}`,
+      renotify: true,
+      data: { url: location.href },
+    };
+    try {
+      const registration = swRegistration || await navigator.serviceWorker?.ready;
+      if (registration) await registration.showNotification(title, options);
+      else if ('Notification' in window && Notification.permission === 'granted') new Notification(title, options);
+    } catch (error) {
+      console.warn('could not display go notification', error);
+    }
+  }
+
+  function focusWatchedVehicle() {
+    if (!watched) return;
+    const stop = net.stops[watched.option.legs[0].on.si];
+    const coords = [[origin.lon, origin.lat], [stop.lon, stop.lat]];
+    const vehicle = vehicles.find(item => item.id === watched.vehicleId);
+    if (vehicle) {
+      const track = tracks.get(vehicle.id);
+      coords.push(track ? currentPos(track, performance.now()) : [vehicle.lon, vehicle.lat]);
+    }
+    fitTo(coords);
+  }
+
+  function stopWatching(silent = false) {
+    if (!watched && silent) return;
+    watched = null;
+    $('#watcher').classList.add('hidden');
+    $('#watcher').classList.remove('go-now');
+    $('#watcher').innerHTML = '';
+    $('#panel').classList.remove('watch-mode');
+    document.title = BASE_TITLE;
+    if (!silent && options.length) renderOptions();
+    renderVehicles();
+    updateShare();
+  }
+
   function setHighlight(feats) { if (map.getSource('highlight')) { map.getSource('highlight').setData({ type: 'FeatureCollection', features: feats }); map.getSource('stops').setData(empty()); map.getSource('walk').setData(empty()); } renderVehicles(); }
   function fitTo(coords) {
     const b = coords.reduce((bb, c) => bb.extend(c), new maplibregl.LngLatBounds(coords[0], coords[0]));
@@ -550,8 +822,8 @@
   function updateShare() {
     let text = "Every Muni, BART & Caltrain in SF on one live map 🚋";
     if (origin && dest && activeOpt) {
-      const first = activeOpt.approaching[0]; const r = activeOpt.legs[0].route;
-      text = `Where's my Muni? Watching the ${r.short} crawl toward me live${first ? ` — ${first.real ? '' : '~'}${fmtMin(first.eta)} out` : ''} 🚋 ${origin.name} → ${dest.name}`;
+      const first = watched?.candidate || activeOpt.approaching[0]; const r = activeOpt.legs[0].route;
+      text = `Where's my Muni? ${watched ? 'Watching' : 'Taking'} the ${r.short}${first ? ` — ${first.real ? '' : '~'}${fmtMin(first.eta)} out` : ''} 🚋 ${origin.name} → ${dest.name}`;
     }
     $('#share').href = `https://twitter.com/intent/tweet?text=${encodeURIComponent(text)}&url=${encodeURIComponent(location.href)}`;
   }
